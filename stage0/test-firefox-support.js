@@ -29,11 +29,12 @@ function makeLocalStore() {
   };
 }
 
-function runCompatWith(extObject, { exposeAs = "browser", userAgent = "" } = {}) {
+function runCompatWith(extObject, { exposeAs = "browser", userAgent = "", authHost = false } = {}) {
   const sandbox = { console };
   sandbox[exposeAs] = extObject;
   sandbox.navigator = { userAgent };
   sandbox.globalThis = sandbox;
+  if (authHost) sandbox.__PRAIRIERUN_AUTH_HOST = true;
   vm.createContext(sandbox);
   vm.runInContext(fs.readFileSync(COMPAT_PATH, "utf8"), sandbox, { filename: "compat.js" });
   return sandbox.PrairieRunExt;
@@ -92,6 +93,55 @@ test("Brave-like user agents do not select Firefox OAuth behavior", () => {
   const ns = firefoxNamespace();
   const ext = runCompatWith(ns, { exposeAs: "browser", userAgent: "Mozilla/5.0 Chrome/120.0 Safari/537.36" });
   assert.equal(ext.isFirefox, false);
+});
+
+test("compat serializes identity.launchWebAuthFlow calls within one context", async () => {
+  const order = [];
+  let releaseFirst;
+  const firstGate = new Promise((resolve) => { releaseFirst = resolve; });
+  let active = 0;
+  let maxActive = 0;
+  const ns = firefoxNamespace();
+  ns.identity.launchWebAuthFlow = async (details) => {
+    active += 1;
+    maxActive = Math.max(maxActive, active);
+    order.push(`start:${details.url}`);
+    if (details.url === "first") await firstGate;
+    active -= 1;
+    order.push(`end:${details.url}`);
+    return `done:${details.url}`;
+  };
+  const ext = runCompatWith(ns, { exposeAs: "chrome", userAgent: "Mozilla/5.0 Chrome/120.0", authHost: true });
+
+  const first = ext.identityLaunchWebAuthFlow({ url: "first", interactive: true });
+  const second = ext.identityLaunchWebAuthFlow({ url: "second", interactive: true });
+  await new Promise((resolve) => setImmediate(resolve));
+  // Only the first flow has launched; the second waits for it to settle.
+  assert.equal(active, 1);
+  assert.deepEqual([...order], ["start:first"]);
+
+  releaseFirst();
+  assert.equal(await first, "done:first");
+  assert.equal(await second, "done:second");
+  assert.equal(maxActive, 1);
+  assert.deepEqual([...order], ["start:first", "end:first", "start:second", "end:second"]);
+});
+
+test("page-context identityLaunchWebAuthFlow proxies to the background auth host", async () => {
+  const seen = [];
+  const ns = firefoxNamespace();
+  ns.identity.launchWebAuthFlow = async () => {
+    throw new Error("page must not call identity.launchWebAuthFlow directly");
+  };
+  ns.runtime.sendMessage = async (message) => {
+    seen.push(message);
+    assert.equal(message.type, "PRAIRIERUN_LAUNCH_WEB_AUTH_FLOW");
+    return { ok: true, responseUrl: "https://ext.chromiumapp.org/oauth2#access_token=tok" };
+  };
+  const ext = runCompatWith(ns, { exposeAs: "chrome", userAgent: "Mozilla/5.0 Chrome/120.0", authHost: false });
+  const url = await ext.identityLaunchWebAuthFlow({ url: "https://accounts.google.com/o/oauth2/v2/auth", interactive: true });
+  assert.match(url, /access_token=tok/);
+  assert.equal(seen.length, 1);
 });
 
 test("permissions helpers normalize bare origins to match patterns", async () => {
@@ -212,7 +262,7 @@ test("dashboard suppresses unconfigured Firefox Google OAuth client notices from
   assert.equal(friendlySyncMessage(directSyncNotice), "");
 
   assert.equal(isSuppressedSyncMessage("Scanning…"), false);
-  // Direct Google sync status strings stay suppressed while that path is hidden.
-  assert.equal(isSuppressedSyncMessage("Synchronizing Google Calendar…"), true);
+  // Direct Google Calendar sync is on again; those status strings stay visible.
+  assert.equal(isSuppressedSyncMessage("Synchronizing Google Calendar…"), false);
   assert.equal(isSuppressedSyncMessage("Sync failed."), false);
 });

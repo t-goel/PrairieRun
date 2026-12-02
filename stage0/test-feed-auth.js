@@ -1,5 +1,5 @@
 // Unit tests for extension/feed-auth.js: Convex Auth Google flow,
-// anonymous feed migration, second-device hydration, and sign-out.
+// anonymous feed migration, second-device hydration, outage handling, and sign-out.
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const path = require("path");
@@ -78,7 +78,24 @@ test("authenticateAndHydrate migrates existing anonymous feed on first sign-in",
   globalThis.fetch = async (url, init) => {
     const body = JSON.parse(init.body || "{}");
     if (url.includes("/api/action") && body.path === "auth:signIn") {
+      if (body.args.provider === "google") {
+        // Leg 1: start the flow. Must carry our extension redirect URL.
+        assert.equal(body.args.params.redirectTo, "https://test-prairierun-ext.chromiumapp.org/convex");
+        return {
+          ok: true,
+          json: async () => ({
+            status: "success",
+            value: {
+              redirect: "https://admired-wildebeest-287.convex.site/api/auth/signin/google?code=verifier_abc&redirectTo=https%3A%2F%2Ftest-prairierun-ext.chromiumapp.org%2Fconvex",
+              verifier: "verifier_abc",
+            },
+          }),
+        };
+      }
+      // Leg 3: exchange code + verifier. No provider on this call.
+      assert.equal(body.args.provider, undefined);
       assert.equal(body.args.params.code, "mock_auth_code_12345");
+      assert.equal(body.args.verifier, "verifier_abc");
       return {
         ok: true,
         json: async () => ({ status: "success", value: { tokens: { token: "jwt_token_user_1" } } }),
@@ -133,6 +150,20 @@ test("authenticateAndHydrate invokes getOrCreateFeed on a second device without 
   globalThis.fetch = async (url, init) => {
     const body = JSON.parse(init.body || "{}");
     if (url.includes("/api/action") && body.path === "auth:signIn") {
+      if (body.args.provider === "google") {
+        return {
+          ok: true,
+          json: async () => ({
+            status: "success",
+            value: {
+              redirect: "https://admired-wildebeest-287.convex.site/api/auth/signin/google?code=verifier_def",
+              verifier: "verifier_def",
+            },
+          }),
+        };
+      }
+      assert.equal(body.args.provider, undefined);
+      assert.equal(body.args.verifier, "verifier_def");
       return {
         ok: true,
         json: async () => ({ status: "success", value: { tokens: { token: "jwt_token_user_2" } } }),
@@ -169,6 +200,39 @@ test("authenticateAndHydrate invokes getOrCreateFeed on a second device without 
   assert.equal(updatedSecrets.relayPublishKey, "derived_feed_key_123");
 });
 
+test("signInWithGoogle surfaces a short human error when Convex returns 500", async () => {
+  installMockExt();
+  globalThis.fetch = async () => ({
+    ok: true,
+    json: async () => ({
+      status: "error",
+      errorMessage: "[Request ID: a242d31c61a2be00] Server Error",
+    }),
+  });
+  await assert.rejects(
+    () => feedAuth.signInWithGoogle(),
+    (err) => {
+      assert.equal(
+        err.message,
+        "Could not start Google sign-in. Try again in a minute."
+      );
+      return true;
+    }
+  );
+});
+
+test("signInWithGoogle fails clearly when auth:signIn returns no verifier (broken backend config)", async () => {
+  installMockExt();
+  globalThis.fetch = async () => ({
+    ok: true,
+    json: async () => ({ status: "success", value: { redirect: "https://x/?code=y" } }),
+  });
+  await assert.rejects(
+    () => feedAuth.signInWithGoogle(),
+    /sign-in service is unavailable/
+  );
+});
+
 test("signOut clears session token and removes authAccount tag", async () => {
   const env = installMockExt();
   env.store.set("prairierunSettings", {
@@ -182,6 +246,7 @@ test("signOut clears session token and removes authAccount tag", async () => {
     const body = JSON.parse(init.body || "{}");
     if (body.path === "auth:signOut") {
       signOutCalled = true;
+      assert.equal(init.headers.Authorization, "Bearer jwt_token_123");
       return { ok: true, json: async () => ({ status: "success" }) };
     }
     throw new Error(`Unexpected fetch to ${url}`);
@@ -202,6 +267,38 @@ test("signOut clears session token and removes authAccount tag", async () => {
   // Auth status now reports not signed in
   const status = await feedAuth.getAuthStatus();
   assert.equal(status.signedIn, false);
+});
+
+test("signInWithGoogle maps Chrome's web-auth-busy error to a friendly message", async () => {
+  installMockExt();
+  // Chrome throws this when a web auth flow is already open in the extension.
+  globalThis.PrairieRunExt.identityLaunchWebAuthFlow = async () => {
+    throw new Error("Only one web auth flow is allowed at a time.");
+  };
+  globalThis.fetch = async (url, init) => {
+    const body = JSON.parse(init.body || "{}");
+    if (url.includes("/api/action") && body.path === "auth:signIn" && body.args.provider === "google") {
+      return {
+        ok: true,
+        json: async () => ({
+          status: "success",
+          value: {
+            redirect: "https://admired-wildebeest-287.convex.site/api/auth/signin/google?code=verifier_busy",
+            verifier: "verifier_busy",
+          },
+        }),
+      };
+    }
+    throw new Error(`Unexpected fetch to ${url}`);
+  };
+  await assert.rejects(
+    () => feedAuth.signInWithGoogle(),
+    (err) => {
+      assert.match(err.message, /Another Google sign-in is already open/i);
+      assert.doesNotMatch(err.message, /only one web auth flow/i);
+      return true;
+    }
+  );
 });
 
 test("classifyConvexFailure identifies a disabled deployment without leaking request IDs", () => {

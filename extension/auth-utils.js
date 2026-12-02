@@ -7,6 +7,8 @@
     if (message.includes("redirect_uri_mismatch") || (message.includes("redirect") && message.includes("mismatch"))) {
       return "redirect_mismatch";
     }
+    if (message.includes("only one web auth flow")) return "auth_busy";
+
     if (message.includes("invalid_client")) return "invalid_client";
     if (
       message.includes("cancel") ||
@@ -31,26 +33,22 @@
   }
 
   function formatAuthError(kind, details = {}) {
-    const redirectUri = details.redirectUri ? ` Exact redirect URI for this install: ${details.redirectUri}` : "";
     switch (kind) {
       case "redirect_mismatch":
         return (
-          "This install's extension ID + redirect URI isn't registered on the Google OAuth client." +
-          " Open extension/google-calendar-setup.md, add the redirect URI to the OAuth client, then reload the extension." +
-          redirectUri
+          "Google rejected this browser's OAuth redirect (common on Helium). " +
+          "Use Chrome/Brave for Calendar sign-in, or register a Web OAuth client with the exact redirect URI shown below."
         );
+      case "auth_busy":
+        return "Another Google sign-in is already open. Close that window, wait a second, then try again.";
       case "invalid_client":
-        return (
-          "The configured Google OAuth client ID is wrong or not a Chrome-extension client." +
-          " Check extension/oauth-config.js points at your GCP project's client ID, then reload the extension." +
-          redirectUri
-        );
+        return "Google Calendar sign-in is not available in this build.";
       case "cancelled":
-        return "Google sign-in was cancelled. Click Connect Google Calendar to try again.";
+        return "Google sign-in was cancelled. Click Sign in with Google to try again.";
       case "unauthorized":
-        return "Google rejected the saved sign-in (expired or revoked). Click Connect Google Calendar to sign in again.";
+        return "Google rejected the saved sign-in (expired or revoked). Click Sign in with Google again.";
       default:
-        return details.message || "Google sign-in failed. Try Connect again.";
+        return details.message || "Google sign-in failed. Try Sign in with Google again.";
     }
   }
 
