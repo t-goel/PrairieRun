@@ -21,6 +21,16 @@
   const OUTAGE_MESSAGE = "Live feed sync is paused: the PrairieRun sign-in service is unavailable. Your existing feed keeps working.";
   const NETWORK_MESSAGE = "Could not reach the PrairieRun sign-in service. Your existing feed keeps working.";
 
+  // Shown when the Convex deployment has no Google OAuth client configured
+  // (AUTH_GOOGLE_ID / AUTH_GOOGLE_SECRET). Google answers such an authorize
+  // request with an error page, which launchWebAuthFlow reports as a plain
+  // cancellation, so the client checks the provider URL instead.
+  const GOOGLE_NOT_CONFIGURED = "Google sign-in isn't set up for PrairieRun yet. Try again later.";
+  const GOOGLE_MISCONFIGURED_RE = /redirect_uri_mismatch|invalid_client|deleted_client|unauthorized_client/i;
+  const SIGN_IN_CANCELLED_RE = /did not approve|authorization page could not be loaded|user clos|user cancel|user dismiss|window was closed|access_denied/i;
+  const SIGN_IN_EXPIRED_RE = /invalid verifier|invalid verification code|expired verification code/i;
+  const UNAUTHENTICATED_RE = /unauth|not authenticated|invalid token|no identity/i;
+
   const outageState = { active: false, message: null, reason: null, checkedAt: 0 };
   const outageListeners = new Set();
 
@@ -31,16 +41,18 @@
   // Classify a Convex failure without ever throwing. Raw request IDs and stack
   // detail never reach the UI; callers get one short, actionable sentence.
   function classifyConvexFailure(error) {
-    const text = String(error?.message || error || "");
+    const raw = error?.cause || error;
+    const text = String(raw?.message || raw || error?.message || error || "");
     if (NETWORK_RE.test(text)) {
       return { outage: true, message: NETWORK_MESSAGE };
     }
     if (OUTAGE_RE.test(text)) {
       return { outage: true, message: OUTAGE_MESSAGE };
     }
+    const display = String(error?.message || error || "").trim();
     return {
       outage: false,
-      message: text.trim() && text.length <= 160 ? text.trim() : "Something went wrong. Try again in a minute.",
+      message: display && display.length <= 160 ? display : "Something went wrong. Try again in a minute.",
     };
   }
 
@@ -65,9 +77,10 @@
   function reportOutage(error, fallbackMessage) {
     const info = classifyConvexFailure(error);
     if (info.outage) {
+      const raw = error?.cause || error;
       outageState.active = true;
       outageState.message = fallbackMessage || info.message;
-      outageState.reason = String(error?.message || error || "");
+      outageState.reason = String(raw?.message || raw || "");
       outageState.checkedAt = Date.now();
       emitOutage();
     }
@@ -157,10 +170,12 @@
     return `https://${api?.runtime?.id || "prairierun"}.chromiumapp.org/convex`;
   }
 
-  async function callConvexAction(cloudUrl, path, args) {
+  async function callConvexAction(cloudUrl, path, args, token) {
+    const headers = { "Content-Type": "application/json" };
+    if (token) headers["Authorization"] = `Bearer ${token}`;
     const response = await fetch(`${cloudUrl}/api/action`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: JSON.stringify({
         path,
         args,
@@ -202,6 +217,55 @@
     return data.value !== undefined ? data.value : data;
   }
 
+  // Short, human-readable text for request failures against the Convex
+  // deployment. Never surfaces raw Convex request IDs or stack details.
+  function shortServiceError(err, fallback) {
+    const msg = String(err?.message || err || "");
+    if (UNAUTHENTICATED_RE.test(msg)) {
+      return "Sign-in didn't stick. Please sign in with Google again.";
+    }
+    if (/failed to fetch|networkerror|load failed|could not reach/i.test(msg)) {
+      return "Could not reach the PrairieRun sign-in service. Check your connection and try again.";
+    }
+    // Convex reports both real outages and backend config errors as an opaque
+    // `[Request ID: ...] Server Error`, so callers supply the useful wording.
+    if (/Internal Server Error|\(500\)|Request ID/i.test(msg)) return fallback;
+    const trimmed = msg.trim();
+    if (!trimmed || trimmed.length > 160) return fallback;
+    return trimmed;
+  }
+
+  // Google-specific wrapping around the shared service error text.
+  function shortAuthError(err, fallback) {
+    const msg = String(err?.message || err || "");
+    if (/only one web auth flow/i.test(msg)) {
+      return "Another Google sign-in is already open. Close that window, wait a second, then try again.";
+    }
+    if (SIGN_IN_CANCELLED_RE.test(msg)) return "Google sign-in was cancelled.";
+    if (GOOGLE_MISCONFIGURED_RE.test(msg)) return GOOGLE_NOT_CONFIGURED;
+    if (SIGN_IN_EXPIRED_RE.test(msg)) return "Sign-in expired before it completed. Please sign in again.";
+    return shortServiceError(err, fallback);
+  }
+
+  function wrapAuthError(err, fallback) {
+    const wrapped = new Error(shortAuthError(err, fallback));
+    if (err !== undefined && err !== null) wrapped.cause = err;
+    return wrapped;
+  }
+
+  // Extract client_id when present. Never fetch the Convex mid-URL from the
+  // options page: that request is CORS-blocked and can consume the one-time
+  // auth code before launchWebAuthFlow runs.
+  function googleClientId(url) {
+    try {
+      const id = String(new URL(url).searchParams.get("client_id") || "").trim();
+      if (!id || id === "undefined" || id === "null") return "";
+      return id;
+    } catch {
+      return "";
+    }
+  }
+
   async function signInWithGoogle({ convexUrl } = {}) {
     const api = ext();
     if (!api || typeof api.identityLaunchWebAuthFlow !== "function") {
@@ -210,21 +274,39 @@
     const { siteUrl, cloudUrl } = resolveConvexUrls(convexUrl);
     const redirectUrl = getRedirectUrl();
 
-    const signinUrl = new URL(`${siteUrl}/api/auth/signin/google`);
-    signinUrl.searchParams.set("redirectTo", redirectUrl);
+    // Leg 1: ask Convex Auth where Google's consent screen is. It returns the
+    // /api/auth/signin/google URL (with the required verifier `code` param)
+    // plus the verifier that leg 3 must present.
+    let started;
+    try {
+      started = await callConvexAction(cloudUrl, "auth:signIn", {
+        provider: "google",
+        params: { redirectTo: redirectUrl },
+      });
+    } catch (err) {
+      throw wrapAuthError(err, "Could not start Google sign-in. Try again in a minute.");
+    }
+    const authorizeUrl = started?.redirect;
+    const verifier = started?.verifier;
+    if (!authorizeUrl || !verifier) {
+      throw new Error("The PrairieRun sign-in service is unavailable right now. Try again in a minute.");
+    }
+    // Only reject if this URL already carries an explicit broken client_id.
+    // Real Convex mid-URLs omit client_id; do not fetch them from the page.
+    if (new URL(authorizeUrl).searchParams.has("client_id") && !googleClientId(authorizeUrl)) {
+      throw new Error(GOOGLE_NOT_CONFIGURED);
+    }
 
+    // Leg 2: open Google's consent screen. Convex's callback redirects the
+    // popup back to our extension redirect URL with a one-time code.
     let responseUrl;
     try {
       responseUrl = await api.identityLaunchWebAuthFlow({
-        url: signinUrl.toString(),
+        url: authorizeUrl,
         interactive: true,
       });
     } catch (err) {
-      const msg = String(err?.message || err || "");
-      if (/user closed|cancelled|user dismissed|window was closed/i.test(msg)) {
-        throw new Error("Google sign-in was cancelled.");
-      }
-      throw err;
+      throw wrapAuthError(err, "Google sign-in did not complete. Please try again.");
     }
 
     if (!responseUrl) {
@@ -234,19 +316,26 @@
     const parsed = new URL(responseUrl);
     const code = parsed.searchParams.get("code");
     if (!code) {
-      const errParam = parsed.searchParams.get("error_description") || parsed.searchParams.get("error");
-      throw new Error(errParam ? `Sign-in failed: ${errParam}` : "Convex did not return an authorization code.");
+      const errParam = parsed.searchParams.get("error_description") || parsed.searchParams.get("error") || "";
+      throw wrapAuthError(errParam, "Google sign-in did not complete. Please try again.");
     }
 
-    // Exchange the verification code for session tokens
-    const exchange = await callConvexAction(cloudUrl, "auth:signIn", {
-      params: { code },
-      provider: "google",
-    });
+    // Leg 3: exchange the one-time code + verifier for session tokens. This
+    // must go through auth:signIn with params.code (no provider), exactly as
+    // the Convex Auth client does.
+    let exchange;
+    try {
+      exchange = await callConvexAction(cloudUrl, "auth:signIn", {
+        params: { code },
+        verifier,
+      });
+    } catch (err) {
+      throw wrapAuthError(err, "Could not finish signing in. Try again in a minute.");
+    }
 
     const token = exchange?.tokens?.token || exchange?.token;
     if (!token) {
-      throw new Error("Convex Auth did not return a session token.");
+      throw new Error("Sign-in expired before it completed. Please sign in again.");
     }
 
     return { token, cloudUrl, siteUrl };
@@ -282,6 +371,8 @@
     let feedData;
     let migrated = false;
 
+    const FEED_FAILURE = "Could not load your PrairieRun feed. Try again in a minute.";
+
     if (isAnonymous) {
       // First sign-in: attempt to adopt existing anonymous feed
       try {
@@ -293,17 +384,38 @@
         migrated = Boolean(linkResult.migrated);
       } catch (_err) {
         // If legacy linking fails (e.g. key mismatch or conflict), fall back to getOrCreateFeed
-        feedData = await callConvexMutation(cloudUrl, token, "feeds:getOrCreateFeed", {});
+        try {
+          feedData = await callConvexMutation(cloudUrl, token, "feeds:getOrCreateFeed", {});
+        } catch (err) {
+          const wrapped = new Error(shortServiceError(err, FEED_FAILURE));
+          wrapped.cause = err;
+          throw wrapped;
+        }
       }
     } else {
       // Second device or new activation: load or create feed for signed-in user
-      feedData = await callConvexMutation(cloudUrl, token, "feeds:getOrCreateFeed", {});
+      try {
+        feedData = await callConvexMutation(cloudUrl, token, "feeds:getOrCreateFeed", {});
+      } catch (err) {
+        const wrapped = new Error(shortServiceError(err, FEED_FAILURE));
+        wrapped.cause = err;
+        throw wrapped;
+      }
     }
 
     const feedId = feedData?.feedId;
     const key = feedData?.key;
     if (!feedId || !key) {
-      throw new Error("Convex backend did not return feed credentials.");
+      throw new Error("The PrairieRun feed service did not return a feed. Try again in a minute.");
+    }
+
+    // A changed feed id means the stored publish state (URL, content hash)
+    // belongs to another feed. Drop it so the next publish uploads under the
+    // signed-in feed instead of reusing the old blob URL.
+    if (currentRelay.feedId && currentRelay.feedId !== feedId && api.storageLocalSet) {
+      try {
+        await api.storageLocalSet({ prairierunRelayStatus: { feedId } });
+      } catch { /* stale status is corrected by the next publish */ }
     }
 
     // Hydrate local relay settings & secrets
@@ -330,6 +442,8 @@
         await api.setSessionValue(SESSION_TOKEN_KEY, token);
       } catch { /* best effort */ }
     }
+
+    clearOutage();
 
     return {
       ok: true,
@@ -409,12 +523,13 @@
 
     const { cloudUrl } = resolveConvexUrls(convexUrl);
 
-    // Attempt server sign-out if token is in session
+    // Attempt server sign-out if token is in session (the bearer token
+    // identifies the session Convex Auth should invalidate).
     if (typeof api.getSessionValue === "function") {
       try {
         const token = await api.getSessionValue(SESSION_TOKEN_KEY);
         if (token) {
-          await callConvexAction(cloudUrl, "auth:signOut", {}).catch(() => {});
+          await callConvexAction(cloudUrl, "auth:signOut", {}, token).catch(() => {});
         }
       } catch { /* best effort */ }
     }
@@ -466,6 +581,9 @@
     DEFAULT_RELAY_URL,
     resolveConvexUrls,
     getRedirectUrl,
+    googleClientId,
+    shortAuthError,
+    shortServiceError,
     classifyConvexFailure,
     getOutageState,
     subscribeToOutage,

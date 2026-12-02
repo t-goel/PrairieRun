@@ -35,9 +35,12 @@ Each `Load unpacked` install has its own extension ID, and the redirect URI look
 
 Preferred fix (one time): share one stable extension ID via manifest `key` pinning:
 
-1. One developer copies the `key` value from their installed manifest (or packs once to generate a `.pem`, keeping the `.pem` private and out of git).
-2. Add that `key` to `extension/manifest.json` and commit it (the `key` is public; the `.pem` stays private — see `extension/key.pem` staying gitignored).
-3. Both developers reload: `chrome://extensions` now shows the same ID, so the single Chrome-extension OAuth client covers both checkouts.
+1. Keep the private key outside the loaded folder (e.g. `secrets/extension-key.pem`,
+   gitignored). Never put a `.pem` under `extension/` — Chromium warns and may
+   treat it as packaged. The public `key` lives in `extension/manifest.base.json`.
+2. Current pinned Chrome extension ID: `fgncndgfndbloldillplemcfoifapnnf`.
+3. Register that ID as the Chrome Extension OAuth client's Item ID. Both
+   developers reload unpacked and get the same ID.
 
 Fallback (no shared key): create one Chrome-extension OAuth client per developer extension ID inside the same GCP project. Each checkout then sets its own client ID in `extension/oauth-config.js` as a local-only change (don't commit the other dev's ID). Prefer the shared `key` so both checkouts use the one committed client ID.
 
