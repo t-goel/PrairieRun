@@ -201,6 +201,13 @@
 
     await applyView();
 
+    if (typeof PrairieRunExt !== "undefined" && typeof PrairieRunExt.addStorageChangedListener === "function") {
+      PrairieRunExt.addStorageChangedListener((changes, areaName) => {
+        if (areaName !== "local" || !changes?.prairierunSecrets) return;
+        applyView().catch(() => {});
+      });
+    }
+
     changeButton.addEventListener("click", async () => {
       editing = true;
       feedInput.value = "";

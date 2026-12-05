@@ -7,6 +7,16 @@
   const SECRETS_KEY = "prairierunSecrets";
   const FEED_AUTH_KEY = "prairierunFeedAuth";
   const SESSION_TOKEN_KEY = "prairierunFeedAuthToken";
+  const PROFILE_SYNC_META_KEY = "prairierunProfileSyncMeta";
+  const KEYWORD_FILTERS_KEY = "prairierunKeywordFilters";
+  const HIDDEN_CALENDAR_KEY = "prairierunHiddenFromCalendar";
+  const REMOVED_DEADLINES_KEY = "prairierunRemovedDeadlines";
+  const ASSIGNMENT_LINKS_KEY = "prairierunAssignmentLinks";
+  const DEADLINES_KEY = "prairierunDeadlines";
+  const COURSE_LINKS_KEY = "prairierunCourseLinks";
+  const COURSES_KEY = "prairierunCourses";
+  const RELAY_STATUS_KEY = "prairierunRelayStatus";
+  const COURSE_FEEDS_KEY = "prairierunCourseFeeds";
 
   const DEFAULT_CONVEX_SITE_URL = "https://admired-wildebeest-287.convex.site";
   const DEFAULT_CONVEX_CLOUD_URL = "https://admired-wildebeest-287.convex.cloud";
@@ -215,6 +225,191 @@
       throw new Error(data.errorMessage || `Convex mutation ${path} failed.`);
     }
     return data.value !== undefined ? data.value : data;
+  }
+
+  async function callConvexQuery(cloudUrl, token, path, args = {}) {
+    const headers = { "Content-Type": "application/json" };
+    if (token) headers["Authorization"] = `Bearer ${token}`;
+
+    const response = await fetch(`${cloudUrl}/api/query`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        path,
+        args,
+        format: "json",
+      }),
+    });
+    if (!response.ok) {
+      const body = await response.text().catch(() => "");
+      throw new Error(`Convex query ${path} failed (${response.status}): ${body.slice(0, 150)}`);
+    }
+    const data = await response.json();
+    if (data.status === "error") {
+      throw new Error(data.errorMessage || `Convex query ${path} failed.`);
+    }
+    return data.value !== undefined ? data.value : data;
+  }
+
+  function hasCustomLocalState(snapshot) {
+    if (!snapshot || typeof snapshot !== "object") return false;
+    const settings = snapshot.settings || {};
+    const sources = settings.sources || {};
+    for (const [id, entry] of Object.entries(sources)) {
+      if (id !== "prairielearn" && entry?.enabled === true) return true;
+    }
+    if (Array.isArray(settings.courseWebsites) && settings.courseWebsites.length > 0) return true;
+    if (typeof snapshot.canvasFeedUrl === "string" && snapshot.canvasFeedUrl.trim()) return true;
+    if (Array.isArray(snapshot.keywordFilters) && snapshot.keywordFilters.length > 0) return true;
+    if (Array.isArray(snapshot.hiddenFromCalendar) && snapshot.hiddenFromCalendar.length > 0) return true;
+    if (Array.isArray(snapshot.removedDeadlines) && snapshot.removedDeadlines.length > 0) return true;
+    if (Array.isArray(snapshot.deadlines) && snapshot.deadlines.length > 0) return true;
+    if (snapshot.courseLinks && Object.keys(snapshot.courseLinks).length > 0) return true;
+    if (Array.isArray(snapshot.courses) && snapshot.courses.length > 0) return true;
+    return false;
+  }
+
+  async function collectLocalProfileSnapshot() {
+    const api = ext();
+    if (!api?.storageLocalGet) return { snapshot: {}, lastSyncedAt: 0, customized: false };
+    const stored = (await api.storageLocalGet([
+      SETTINGS_KEY,
+      SECRETS_KEY,
+      KEYWORD_FILTERS_KEY,
+      HIDDEN_CALENDAR_KEY,
+      REMOVED_DEADLINES_KEY,
+      ASSIGNMENT_LINKS_KEY,
+      DEADLINES_KEY,
+      COURSE_LINKS_KEY,
+      COURSES_KEY,
+      RELAY_STATUS_KEY,
+      COURSE_FEEDS_KEY,
+      PROFILE_SYNC_META_KEY,
+    ])) || {};
+
+    const settings = stored[SETTINGS_KEY] && typeof stored[SETTINGS_KEY] === "object" ? stored[SETTINGS_KEY] : {};
+    const secrets = stored[SECRETS_KEY] && typeof stored[SECRETS_KEY] === "object" ? stored[SECRETS_KEY] : {};
+    const keywordFilters = Array.from(new Set([
+      ...(Array.isArray(settings.keywordFilters) ? settings.keywordFilters : []),
+      ...(Array.isArray(stored[KEYWORD_FILTERS_KEY]) ? stored[KEYWORD_FILTERS_KEY] : []),
+    ].map((k) => String(k || "").trim()).filter(Boolean)));
+
+    const relaySettings = settings.relay && typeof settings.relay === "object"
+      ? {
+          enabled: settings.relay.enabled === true,
+          ...(typeof settings.relay.relayUrl === "string" ? { relayUrl: settings.relay.relayUrl } : {}),
+          ...(typeof settings.relay.feedId === "string" ? { feedId: settings.relay.feedId } : {}),
+          ...(typeof settings.relay.authAccount === "string" ? { authAccount: settings.relay.authAccount } : {}),
+        }
+      : undefined;
+
+    const cleanSettings = { ...settings };
+    if (relaySettings) cleanSettings.relay = relaySettings;
+    cleanSettings.keywordFilters = keywordFilters;
+
+    const relayStatusRaw = stored[RELAY_STATUS_KEY] && typeof stored[RELAY_STATUS_KEY] === "object"
+      ? stored[RELAY_STATUS_KEY]
+      : null;
+    const relayStatus = relayStatusRaw
+      ? {
+          ...(typeof relayStatusRaw.url === "string" ? { url: relayStatusRaw.url } : {}),
+          ...(typeof relayStatusRaw.feedId === "string" ? { feedId: relayStatusRaw.feedId } : {}),
+          ...(relayStatusRaw.publishedAt != null ? { publishedAt: relayStatusRaw.publishedAt } : {}),
+          ...(typeof relayStatusRaw.count === "number" ? { count: relayStatusRaw.count } : {}),
+          ...(typeof relayStatusRaw.contentHash === "string" ? { contentHash: relayStatusRaw.contentHash } : {}),
+          ...(typeof relayStatusRaw.state === "string" ? { state: relayStatusRaw.state } : {}),
+        }
+      : null;
+
+    const snapshot = {
+      settings: cleanSettings,
+      canvasFeedUrl: typeof secrets.canvasFeedUrl === "string" ? secrets.canvasFeedUrl : "",
+      keywordFilters,
+      hiddenFromCalendar: Array.isArray(stored[HIDDEN_CALENDAR_KEY]) ? stored[HIDDEN_CALENDAR_KEY] : [],
+      removedDeadlines: Array.isArray(stored[REMOVED_DEADLINES_KEY]) ? stored[REMOVED_DEADLINES_KEY] : [],
+      assignmentLinks: stored[ASSIGNMENT_LINKS_KEY] && typeof stored[ASSIGNMENT_LINKS_KEY] === "object" ? stored[ASSIGNMENT_LINKS_KEY] : {},
+      deadlines: Array.isArray(stored[DEADLINES_KEY]) ? stored[DEADLINES_KEY].slice(0, 500) : [],
+      courseLinks: stored[COURSE_LINKS_KEY] && typeof stored[COURSE_LINKS_KEY] === "object" ? stored[COURSE_LINKS_KEY] : {},
+      courses: Array.isArray(stored[COURSES_KEY]) ? stored[COURSES_KEY].slice(0, 200) : [],
+      relayStatus,
+      courseFeeds: stored[COURSE_FEEDS_KEY] && typeof stored[COURSE_FEEDS_KEY] === "object" ? stored[COURSE_FEEDS_KEY] : {},
+      clientUpdatedAt: Date.now(),
+    };
+    const meta = stored[PROFILE_SYNC_META_KEY] && typeof stored[PROFILE_SYNC_META_KEY] === "object"
+      ? stored[PROFILE_SYNC_META_KEY]
+      : {};
+    return {
+      snapshot,
+      lastSyncedAt: Number(meta.lastSyncedAt) || 0,
+      customized: hasCustomLocalState(snapshot),
+    };
+  }
+
+  async function applyRemoteProfileSnapshot(remoteState, updatedAt, { feedId, relayUrl } = {}) {
+    const api = ext();
+    if (!api?.storageLocalGet || !api?.storageLocalSet || !remoteState || typeof remoteState !== "object") return false;
+    const stored = (await api.storageLocalGet([SETTINGS_KEY, SECRETS_KEY])) || {};
+    const localSettings = stored[SETTINGS_KEY] && typeof stored[SETTINGS_KEY] === "object" ? stored[SETTINGS_KEY] : {};
+    const localSecrets = stored[SECRETS_KEY] && typeof stored[SECRETS_KEY] === "object" ? stored[SECRETS_KEY] : {};
+
+    const remoteSettings = remoteState.settings && typeof remoteState.settings === "object" ? remoteState.settings : {};
+    const nextRelay = {
+      ...(localSettings.relay || {}),
+      ...(remoteSettings.relay || {}),
+      enabled: true,
+      feedId: feedId || localSettings.relay?.feedId || remoteSettings.relay?.feedId,
+      relayUrl: localSettings.relay?.relayUrl || remoteSettings.relay?.relayUrl || relayUrl || DEFAULT_RELAY_URL,
+      authAccount: "google",
+    };
+
+    const keywordFilters = Array.from(new Set([
+      ...(Array.isArray(remoteState.keywordFilters) ? remoteState.keywordFilters : []),
+      ...(Array.isArray(remoteSettings.keywordFilters) ? remoteSettings.keywordFilters : []),
+    ].map((k) => String(k || "").trim()).filter(Boolean)));
+
+    const mergedSettings = {
+      ...localSettings,
+      ...remoteSettings,
+      keywordFilters,
+      relay: nextRelay,
+    };
+
+    const nextSecrets = { ...localSecrets };
+    if (typeof remoteState.canvasFeedUrl === "string" && remoteState.canvasFeedUrl.trim()) {
+      nextSecrets.canvasFeedUrl = remoteState.canvasFeedUrl.trim();
+    }
+
+    const updates = {
+      [SETTINGS_KEY]: mergedSettings,
+      [SECRETS_KEY]: nextSecrets,
+      [KEYWORD_FILTERS_KEY]: keywordFilters,
+      [HIDDEN_CALENDAR_KEY]: Array.isArray(remoteState.hiddenFromCalendar) ? remoteState.hiddenFromCalendar : [],
+      [REMOVED_DEADLINES_KEY]: Array.isArray(remoteState.removedDeadlines) ? remoteState.removedDeadlines : [],
+      [PROFILE_SYNC_META_KEY]: { lastSyncedAt: Number(updatedAt) || Date.now(), lastPulledAt: Date.now() },
+    };
+    if (remoteState.assignmentLinks && typeof remoteState.assignmentLinks === "object") {
+      updates[ASSIGNMENT_LINKS_KEY] = remoteState.assignmentLinks;
+    }
+    if (Array.isArray(remoteState.deadlines)) {
+      updates[DEADLINES_KEY] = remoteState.deadlines;
+    }
+    if (remoteState.courseLinks && typeof remoteState.courseLinks === "object") {
+      updates[COURSE_LINKS_KEY] = remoteState.courseLinks;
+    }
+    if (Array.isArray(remoteState.courses)) {
+      updates[COURSES_KEY] = remoteState.courses;
+    }
+    if (remoteState.relayStatus && typeof remoteState.relayStatus === "object" && remoteState.relayStatus.url) {
+      if (!nextRelay.feedId || !remoteState.relayStatus.feedId || remoteState.relayStatus.feedId === nextRelay.feedId) {
+        updates[RELAY_STATUS_KEY] = remoteState.relayStatus;
+      }
+    }
+    if (remoteState.courseFeeds && typeof remoteState.courseFeeds === "object") {
+      updates[COURSE_FEEDS_KEY] = remoteState.courseFeeds;
+    }
+
+    await api.storageLocalSet(updates);
+    return true;
   }
 
   // Short, human-readable text for request failures against the Convex
@@ -443,6 +638,30 @@
       } catch { /* best effort */ }
     }
 
+    // Best-effort cross-device profile sync (settings, enabled sources, websites,
+    // Canvas feed URL, exclude filters, cached digest & course links). Never fails
+    // sign-in if profile:syncProfile isn't deployed/mocked or encounters a flake.
+    let profileAction = null;
+    try {
+      const { snapshot, lastSyncedAt, customized } = await collectLocalProfileSnapshot();
+      const syncResult = await callConvexMutation(cloudUrl, token, "profile:syncProfile", {
+        localStateJson: JSON.stringify(snapshot),
+        localHasCustomizations: customized,
+        lastSyncedAt,
+      });
+      profileAction = syncResult?.action || null;
+      if (profileAction === "pulled" && syncResult?.state) {
+        await applyRemoteProfileSnapshot(syncResult.state, syncResult.updatedAt, {
+          feedId,
+          relayUrl: nextRelay.relayUrl,
+        });
+      } else if (profileAction === "pushed" && syncResult?.updatedAt) {
+        await api.storageLocalSet?.({
+          [PROFILE_SYNC_META_KEY]: { lastSyncedAt: syncResult.updatedAt, lastPushedAt: Date.now() },
+        });
+      }
+    } catch { /* best effort so feed auth still completes */ }
+
     clearOutage();
 
     return {
@@ -451,7 +670,80 @@
       key,
       migrated,
       relayUrl: nextRelay.relayUrl,
+      ...(profileAction ? { profileAction } : {}),
     };
+  }
+
+  async function hasActiveSession() {
+    const api = ext();
+    if (!api || typeof api.getSessionValue !== "function") return false;
+    try {
+      return Boolean(await api.getSessionValue(SESSION_TOKEN_KEY));
+    } catch {
+      return false;
+    }
+  }
+
+  async function pushLocalProfile({ convexUrl } = {}) {
+    const api = ext();
+    if (!api || typeof api.getSessionValue !== "function") return { ok: false, skipped: "unavailable" };
+    let token;
+    try {
+      token = await api.getSessionValue(SESSION_TOKEN_KEY);
+    } catch {
+      token = null;
+    }
+    if (!token) return { ok: false, skipped: "unauthenticated" };
+
+    const { cloudUrl } = resolveConvexUrls(convexUrl);
+    const { snapshot } = await collectLocalProfileSnapshot();
+    const res = await safeConvexRequest(
+      () => callConvexMutation(cloudUrl, token, "profile:saveProfile", {
+        stateJson: JSON.stringify(snapshot),
+        updatedAt: snapshot.clientUpdatedAt || Date.now(),
+      }),
+      "Could not sync settings to your PrairieRun account."
+    );
+    if (!res.ok) return res;
+    if (res.data?.stale && res.data?.state) {
+      await applyRemoteProfileSnapshot(res.data.state, res.data.updatedAt);
+      return { ok: true, action: "pulled", updatedAt: res.data.updatedAt };
+    }
+    if (res.data?.updatedAt) {
+      await api.storageLocalSet?.({
+        [PROFILE_SYNC_META_KEY]: { lastSyncedAt: res.data.updatedAt, lastPushedAt: Date.now() },
+      });
+    }
+    clearOutage();
+    return { ok: true, action: "pushed", updatedAt: res.data?.updatedAt };
+  }
+
+  async function pullRemoteProfileIfNewer({ convexUrl } = {}) {
+    const api = ext();
+    if (!api || typeof api.getSessionValue !== "function") return { ok: false, skipped: "unavailable" };
+    let token;
+    try {
+      token = await api.getSessionValue(SESSION_TOKEN_KEY);
+    } catch {
+      token = null;
+    }
+    if (!token) return { ok: false, skipped: "unauthenticated" };
+
+    const { cloudUrl } = resolveConvexUrls(convexUrl);
+    const storedMeta = (await api.storageLocalGet?.(PROFILE_SYNC_META_KEY)) || {};
+    const lastSyncedAt = Number(storedMeta[PROFILE_SYNC_META_KEY]?.lastSyncedAt) || 0;
+    const res = await safeConvexRequest(
+      () => callConvexQuery(cloudUrl, token, "profile:getProfile", {}),
+      "Could not check synced PrairieRun profile."
+    );
+    if (!res.ok) return res;
+    const remote = res.data;
+    if (!remote?.state || !remote?.updatedAt || remote.updatedAt <= lastSyncedAt) {
+      return { ok: true, action: "noop" };
+    }
+    await applyRemoteProfileSnapshot(remote.state, remote.updatedAt);
+    clearOutage();
+    return { ok: true, action: "pulled", updatedAt: remote.updatedAt };
   }
 
   // Re-read feed credentials with the cached session token (no Google popup).
@@ -550,9 +842,12 @@
       await api.storageLocalSet?.({ [SETTINGS_KEY]: { ...settings, relay: nextRelay } });
     }
 
-    // Clear feed auth record
+    // Clear feed auth & profile sync watermark
     try {
-      await api.storageLocalSet?.({ [FEED_AUTH_KEY]: { signedIn: false } });
+      await api.storageLocalSet?.({
+        [FEED_AUTH_KEY]: { signedIn: false },
+        [PROFILE_SYNC_META_KEY]: { lastSyncedAt: 0 },
+      });
     } catch { /* best effort */ }
 
     return { ok: true };
@@ -594,8 +889,15 @@
     refreshFeedCredentials,
     signOut,
     getAuthStatus,
+    hasActiveSession,
+    collectLocalProfileSnapshot,
+    hasCustomLocalState,
+    applyRemoteProfileSnapshot,
+    pushLocalProfile,
+    pullRemoteProfileIfNewer,
     callConvexAction,
     callConvexMutation,
+    callConvexQuery,
   };
 
   globalThis.PrairieRunFeedAuth = api;

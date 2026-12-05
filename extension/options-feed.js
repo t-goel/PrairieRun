@@ -468,6 +468,15 @@
     }
 
     await refresh();
+
+    if (typeof PrairieRunExt !== "undefined" && typeof PrairieRunExt.addStorageChangedListener === "function") {
+      PrairieRunExt.addStorageChangedListener((changes, areaName) => {
+        if (areaName !== "local" || !changes) return;
+        if (changes.prairierunRelayStatus || changes.prairierunCourseFeeds || changes.prairierunSettings || changes.prairierunSecrets) {
+          refresh().catch(() => {});
+        }
+      });
+    }
   }
 
   if (typeof document !== "undefined") {

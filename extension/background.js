@@ -2,7 +2,7 @@
 // calendar module. In Firefox's scripts-array background page (or any context
 // where the manifest already loaded them in order) `importScripts` is either
 // undefined or the modules already exist, so this is a no-op there.
-if (typeof importScripts === "function" && !globalThis.PrairieRunCalendar) importScripts("compat.js", "oauth-config.js", "auth-utils.js", "deadline-model.js", "source-registry.js", "net.js", "parse-host.js", "prairielearn-adapter.js", "identity-resolver.js", "source-prairielearn.js", "source-canvas.js", "source-gradescope.js", "source-prairietest.js", "source-courseweb.js", "ics-parse.js", "ics-writer.js", "deadline-store.js", "outputs.js", "relay-push.js", "calendar.js", "sync-orchestrator.js");
+if (typeof importScripts === "function" && !globalThis.PrairieRunCalendar) importScripts("compat.js", "oauth-config.js", "auth-utils.js", "deadline-model.js", "source-registry.js", "net.js", "parse-host.js", "prairielearn-adapter.js", "identity-resolver.js", "source-prairielearn.js", "source-canvas.js", "source-gradescope.js", "source-prairietest.js", "source-courseweb.js", "ics-parse.js", "ics-writer.js", "deadline-store.js", "outputs.js", "relay-push.js", "feed-auth.js", "calendar.js", "sync-orchestrator.js");
 
 // Page contexts proxy launchWebAuthFlow here so Calendar + feed share one mutex.
 globalThis.__PRAIRIERUN_AUTH_HOST = true;
@@ -659,7 +659,38 @@ PrairieRunExt.addRuntimeMessageListener((message, sender, sendResponse) => {
   }
   if (message?.type === "PRAIRIERUN_AUTH_DISCONNECT") {
     debugLog("Google Calendar disconnect requested");
-    PrairieRunCalendar.disconnectGoogleCalendar().then((status) => sendResponse({ ok: true, status })).catch((error) => sendResponse({ ok: false, error: error?.message || "Could not sign out." }));
+    Promise.allSettled([
+      PrairieRunCalendar.disconnectGoogleCalendar(),
+      globalThis.PrairieRunFeedAuth?.signOut?.(),
+    ])
+      .then(([calResult]) => {
+        if (calResult.status === "fulfilled") {
+          sendResponse({ ok: true, status: calResult.value });
+        } else {
+          sendResponse({ ok: false, error: calResult.reason?.message || "Could not sign out." });
+        }
+      });
+    return true;
+  }
+  if (message?.type === "PRAIRIERUN_SYNC_ACCOUNT") {
+    debugLog("Convex account sync requested");
+    if (!globalThis.PrairieRunFeedAuth?.authenticateAndHydrate) {
+      sendResponse({ ok: false, error: "Account sync is unavailable." });
+      return true;
+    }
+    PrairieRunFeedAuth.authenticateAndHydrate(message.options || {})
+      .then((result) => sendResponse(result || { ok: false, error: "Account sync failed." }))
+      .catch((error) => sendResponse({ ok: false, error: error?.message || "Account sync failed." }));
+    return true;
+  }
+  if (message?.type === "PRAIRIERUN_PULL_ACCOUNT") {
+    if (!globalThis.PrairieRunFeedAuth?.pullRemoteProfileIfNewer) {
+      sendResponse({ ok: false, skipped: "unavailable" });
+      return true;
+    }
+    PrairieRunFeedAuth.pullRemoteProfileIfNewer(message.options || {})
+      .then((result) => sendResponse(result || { ok: true, action: "noop" }))
+      .catch((error) => sendResponse({ ok: false, error: error?.message || "Could not check synced profile." }));
     return true;
   }
   if (message?.type === "PRAIRIERUN_REMOVE_ASSIGNMENT") {
@@ -928,19 +959,53 @@ try {
   debugLog("Could not register startup listeners", { error: error.message });
 }
 
+const PROFILE_SYNC_STORAGE_KEYS = new Set([
+  SETTINGS_KEY,
+  "prairierunSecrets",
+  "prairierunKeywordFilters",
+  "prairierunHiddenFromCalendar",
+  "prairierunRemovedDeadlines",
+  "prairierunAssignmentLinks",
+  "prairierunDeadlines",
+  "prairierunCourseLinks",
+  "prairierunCourses",
+  "prairierunRelayStatus",
+  "prairierunCourseFeeds",
+]);
+let profilePushTimer = null;
+
+function scheduleProfilePush() {
+  if (!globalThis.PrairieRunFeedAuth?.pushLocalProfile) return;
+  if (profilePushTimer) clearTimeout(profilePushTimer);
+  profilePushTimer = setTimeout(() => {
+    profilePushTimer = null;
+    globalThis.PrairieRunFeedAuth?.pushLocalProfile?.().catch((error) => {
+      debugLog("Background profile push failed", { error: error?.message || String(error) });
+    });
+  }, 1500);
+}
+
 PrairieRunExt.addStorageChangedListener((changes, areaName) => {
+  if (areaName !== "local" || !changes) return;
   const settingChange = changes[SETTINGS_KEY];
-  if (areaName !== "local" || !settingChange) return;
-  const oldSettings = settingChange.oldValue || {};
-  const newSettings = settingChange.newValue || {};
-  if (oldSettings.completionThreshold !== newSettings.completionThreshold) {
-    findPrairieLearnHomeTab().then((homeTab) => homeTab?.id ? runScan(homeTab.id) : undefined).catch((error) => debugLog("Could not refresh after completion threshold change", { error: error.message }));
+  if (settingChange) {
+    const oldSettings = settingChange.oldValue || {};
+    const newSettings = settingChange.newValue || {};
+    if (oldSettings.completionThreshold !== newSettings.completionThreshold) {
+      findPrairieLearnHomeTab().then((homeTab) => homeTab?.id ? runScan(homeTab.id) : undefined).catch((error) => debugLog("Could not refresh after completion threshold change", { error: error.message }));
+    }
+    if (oldSettings.notificationLeadMinutes !== newSettings.notificationLeadMinutes) {
+      resyncStoredAssignments().catch((error) => debugLog("Could not resynchronize Calendar reminders", { error: error.message }));
+    }
+    if (oldSettings.syncIntervalMinutes !== newSettings.syncIntervalMinutes) {
+      ensureBackgroundSyncAlarm().catch((error) => debugLog("Could not reschedule background sync", { error: error.message }));
+    }
   }
-  if (oldSettings.notificationLeadMinutes !== newSettings.notificationLeadMinutes) {
-    resyncStoredAssignments().catch((error) => debugLog("Could not resynchronize Calendar reminders", { error: error.message }));
-  }
-  if (oldSettings.syncIntervalMinutes !== newSettings.syncIntervalMinutes) {
-    ensureBackgroundSyncAlarm().catch((error) => debugLog("Could not reschedule background sync", { error: error.message }));
+  if (!changes.prairierunProfileSyncMeta) {
+    const changedKeys = Object.keys(changes);
+    if (changedKeys.some((key) => PROFILE_SYNC_STORAGE_KEYS.has(key))) {
+      scheduleProfilePush();
+    }
   }
 });
 

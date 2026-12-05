@@ -10,6 +10,7 @@ const authConnectButton = typeof document !== "undefined" ? document.querySelect
 const authDisconnectButton = typeof document !== "undefined" ? document.querySelector("#auth-disconnect") : null;
 const authOpenCalendarLink = typeof document !== "undefined" ? document.querySelector("#auth-open-calendar") : null;
 const authSyncButton = typeof document !== "undefined" ? document.querySelector("#auth-sync-calendar") : null;
+const authSyncProfileButton = typeof document !== "undefined" ? document.querySelector("#auth-sync-profile") : null;
 const calendarSyncInfo = typeof document !== "undefined" ? document.querySelector("#calendar-sync-info") : null;
 const calendarSyncStatus = typeof document !== "undefined" ? document.querySelector("#calendar-sync-status") : null;
 const calendarSyncDetails = typeof document !== "undefined" ? document.querySelector("#calendar-sync-details") : null;
@@ -279,6 +280,48 @@ function renderAuthStatus(status = {}) {
     applyCalendarLayoutUi(false);
     refreshCalendarSyncStatus(false);
     showAuthError("", false);
+  }
+  refreshProfileSyncState();
+}
+
+async function refreshProfileSyncState() {
+  if (!authSyncProfileButton) return;
+  if (!isGoogleConnected) {
+    authSyncProfileButton.hidden = true;
+    return;
+  }
+  let sessionActive = false;
+  if (typeof PrairieRunFeedAuth !== "undefined" && typeof PrairieRunFeedAuth.hasActiveSession === "function") {
+    try {
+      sessionActive = await PrairieRunFeedAuth.hasActiveSession();
+    } catch {
+      sessionActive = false;
+    }
+  }
+  authSyncProfileButton.hidden = sessionActive;
+}
+
+async function syncConvexAccountAndRefresh({ quiet = false } = {}) {
+  try {
+    const resp = await sendRuntimeMessage({ type: "PRAIRIERUN_SYNC_ACCOUNT" }, 120000);
+    await refreshProfileSyncState();
+    if (!resp?.ok) {
+      if (!quiet && resp?.error) showAuthError(resp.error, true);
+      return resp || { ok: false };
+    }
+    await refreshState();
+    if (!quiet) {
+      if (resp.profileAction === "pulled") {
+        showAuthError("Signed in and restored saved settings and digest.", false);
+      } else {
+        showAuthError("Profile synced across devices.", false);
+      }
+    }
+    return resp;
+  } catch (err) {
+    await refreshProfileSyncState();
+    if (!quiet) showAuthError(err?.message || "Could not sync your PrairieRun profile.", true);
+    return { ok: false, error: err?.message };
   }
 }
 function showAuthError(text, isError) {
@@ -610,6 +653,12 @@ function monitorRefresh(attempt = 0) {
 if (typeof document !== "undefined") {
   refreshState();
   refreshAuthStatus();
+  sendRuntimeMessage({ type: "PRAIRIERUN_PULL_ACCOUNT" }).then((resp) => {
+    refreshProfileSyncState();
+    if (resp?.ok && resp.action === "pulled") {
+      refreshState();
+    }
+  }).catch(() => {});
 }
 
 const layoutRow = calendarLayoutRow();
@@ -627,7 +676,7 @@ if (layoutRow) {
 
 if (typeof PrairieRunExt !== "undefined" && typeof PrairieRunExt.addStorageChangedListener === "function") {
   PrairieRunExt.addStorageChangedListener((changes, areaName) => {
-    if (areaName === "local" && (changes.prairierunSyncStatus || changes.prairierunCalendarSync || changes.prairierunLastDailyCalendarSync || changes.prairierunCalendarMappings)) {
+    if (areaName === "local" && (changes.prairierunSyncStatus || changes.prairierunCalendarSync || changes.prairierunLastDailyCalendarSync || changes.prairierunCalendarMappings || changes.prairierunSettings || changes.prairierunProfileSyncMeta)) {
       refreshState();
       refreshAuthStatus();
     }
@@ -686,13 +735,31 @@ if (completionThresholdElement) {
   });
 }
 
+if (authSyncProfileButton) {
+  authSyncProfileButton.addEventListener("click", async () => {
+    authSyncProfileButton.disabled = true;
+    showAuthError("", false);
+    if (calendarSyncStatus) calendarSyncStatus.textContent = "Syncing PrairieRun profile…";
+    try {
+      const resp = await syncConvexAccountAndRefresh({ quiet: false });
+      refreshCalendarSyncStatus(isGoogleConnected);
+      if (resp?.ok) {
+        showStatus(resp.profileAction === "pulled" ? "Restored saved profile. Syncing sources…" : "Profile synced. Syncing sources…");
+        runManualSync();
+      }
+    } finally {
+      authSyncProfileButton.disabled = false;
+    }
+  });
+}
+
 if (authConnectButton) authConnectButton.addEventListener("click", () => {
   authConnectButton.disabled = true;
   if (calendarSyncStatus) calendarSyncStatus.textContent = "Connecting to Google…";
   if (calendarSyncDetails) calendarSyncDetails.textContent = "";
   if (authStatusElement) { authStatusElement.textContent = ""; authStatusElement.hidden = true; }
   showAuthError("", false);
-  sendRuntimeMessage({ type: "PRAIRIERUN_AUTH_CONNECT" }, 120000).then((response) => {
+  sendRuntimeMessage({ type: "PRAIRIERUN_AUTH_CONNECT" }, 120000).then(async (response) => {
     authConnectButton.disabled = false;
     if (!response?.ok) {
       const cancelled = response?.code === "cancelled" || /cancel/i.test(response?.error || "");
@@ -723,6 +790,8 @@ if (authConnectButton) authConnectButton.addEventListener("click", () => {
     if (authRedirectElement) authRedirectElement.hidden = true;
     if (authCopyButton) authCopyButton.hidden = true;
     renderAuthStatus(response.status);
+    showStatus("Restoring saved settings…");
+    await syncConvexAccountAndRefresh({ quiet: true });
     showStatus("Syncing Google Calendar…");
     runManualSync();
   }).catch((error) => {
