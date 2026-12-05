@@ -266,3 +266,43 @@ test("dashboard suppresses unconfigured Firefox Google OAuth client notices from
   assert.equal(isSuppressedSyncMessage("Synchronizing Google Calendar…"), false);
   assert.equal(isSuppressedSyncMessage("Sync failed."), false);
 });
+
+test("calendar.js on Firefox uses firefoxClientId or configured Web clientId without blocking", async () => {
+  const calls = [];
+  let session;
+  const local = {};
+  const sandbox = {
+    URL, URLSearchParams, TextEncoder, structuredClone,
+    crypto: require("node:crypto").webcrypto,
+    setTimeout: (fn) => { fn(); },
+    console: { log: () => {} },
+    PrairieRunOAuthConfig: { clientId: "shared-web-client.apps.googleusercontent.com" },
+    PrairieRunAuthUtils: require("../extension/auth-utils.js"),
+    PrairieRunExt: {
+      isFirefox: true,
+      getSessionValue: async () => session,
+      setSessionValue: async (_k, v) => { session = v; },
+      removeSessionValue: async () => { session = undefined; },
+      clearSessionValues: async () => { session = undefined; },
+      storageLocalGet: async () => structuredClone(local),
+      storageLocalSet: async (v) => Object.assign(local, structuredClone(v)),
+      identityGetRedirectURL: () => "https://mock-ff.extensions.allizom.org/oauth2",
+      identityLaunchWebAuthFlow: async (details) => {
+        calls.push(details);
+        return "https://mock-ff.extensions.allizom.org/oauth2#access_token=ff_tok&expires_in=3600";
+      },
+    },
+    fetch: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(fs.readFileSync(path.join(ROOT, "extension", "calendar.js"), "utf8"), sandbox, { filename: "calendar.js" });
+
+  const status = await sandbox.PrairieRunCalendar.connect();
+  assert.equal(status.connected, true);
+  assert.equal(new URL(calls[0].url).searchParams.get("client_id"), "shared-web-client.apps.googleusercontent.com");
+
+  await sandbox.PrairieRunCalendar.disconnectGoogleCalendar();
+  sandbox.PrairieRunOAuthConfig.firefoxClientId = "explicit-ff-client.apps.googleusercontent.com";
+  await sandbox.PrairieRunCalendar.connect();
+  assert.equal(new URL(calls[1].url).searchParams.get("client_id"), "explicit-ff-client.apps.googleusercontent.com");
+});
