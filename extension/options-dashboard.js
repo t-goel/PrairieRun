@@ -705,8 +705,9 @@ if (authConnectButton) authConnectButton.addEventListener("click", () => {
       if (response?.redirectUri) authRedirectUri = response.redirectUri;
       else if (response?.status?.redirectUri) authRedirectUri = response.status.redirectUri;
       if (authRedirectElement) authRedirectElement.textContent = authRedirectUri || "";
-      // Helium needs the exact redirect string registered on a Web OAuth client.
-      if (mismatch && authRedirectUri) {
+      // Show the redirect URI + Copy button on mismatch or popup close so
+      // Firefox/Helium users can copy the exact URI to register on the Web client.
+      if ((mismatch || cancelled) && authRedirectUri) {
         if (authRedirectElement) authRedirectElement.hidden = false;
         if (authCopyButton) authCopyButton.hidden = false;
       }

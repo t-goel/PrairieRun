@@ -46,15 +46,25 @@ function getConfiguredClientId() {
   return null;
 }
 
+function getConfiguredFirefoxClientId() {
+  const clientId = globalThis.PrairieRunOAuthConfig?.firefoxClientId;
+  if (typeof clientId === "string" && clientId && !/REPLACE/i.test(clientId)) return clientId;
+  return null;
+}
+
 async function getOAuthClientId() {
   const stored = await PrairieRunExt.storageLocalGet("prairierunSettings");
   const override = stored.prairierunSettings?.googleClientId;
   if (override) return override;
   if (PrairieRunExt.isFirefox) {
-    throw new Error("Firefox needs its own Google OAuth client. Add your Firefox client ID as `googleClientId` in PrairieRun settings (see extension/google-calendar-setup.md).");
+    const firefoxClient = getConfiguredFirefoxClientId();
+    if (firefoxClient) return firefoxClient;
   }
   const configured = getConfiguredClientId();
   if (configured) return configured;
+  if (PrairieRunExt.isFirefox) {
+    throw new Error("Firefox needs its own Google OAuth client. Add your Firefox client ID as `googleClientId` in PrairieRun settings (see extension/google-calendar-setup.md).");
+  }
   // oauth-config.js failed to load (e.g. unit tests): fall back to the
   // baked-in Chrome development client so existing installs keep working.
   // A placeholder REPLACE value is a misconfiguration and must surface.
