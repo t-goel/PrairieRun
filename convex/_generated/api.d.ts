@@ -11,6 +11,7 @@
 import type * as auth from "../auth.js";
 import type * as feeds from "../feeds.js";
 import type * as http from "../http.js";
+import type * as profile from "../profile.js";
 
 import type {
   ApiFromModules,
@@ -22,6 +23,7 @@ declare const fullApi: ApiFromModules<{
   auth: typeof auth;
   feeds: typeof feeds;
   http: typeof http;
+  profile: typeof profile;
 }>;
 
 /**

@@ -11,4 +11,9 @@ export default defineSchema({
   })
     .index("by_user", ["userId"])
     .index("by_feedId", ["feedId"]),
+  userProfiles: defineTable({
+    userId: v.id("users"),
+    stateJson: v.string(),
+    updatedAt: v.number(),
+  }).index("by_user", ["userId"]),
 });

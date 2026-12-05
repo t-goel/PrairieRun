@@ -112,6 +112,15 @@ test("authenticateAndHydrate migrates existing anonymous feed on first sign-in",
           }),
         };
       }
+      if (body.path === "profile:syncProfile") {
+        return {
+          ok: true,
+          json: async () => ({
+            status: "success",
+            value: { action: "noop", updatedAt: 1000 },
+          }),
+        };
+      }
     }
     throw new Error(`Unexpected fetch to ${url}`);
   };
@@ -123,10 +132,10 @@ test("authenticateAndHydrate migrates existing anonymous feed on first sign-in",
   assert.equal(result.migrated, true);
 
   // Verifies linkLegacyFeed was invoked
-  assert.equal(mutationCalls.length, 1);
-  assert.equal(mutationCalls[0].path, "feeds:linkLegacyFeed");
-  assert.equal(mutationCalls[0].args.legacyFeedId, legacyFeedId);
-  assert.equal(mutationCalls[0].auth, "Bearer jwt_token_user_1");
+  const linkCalls = mutationCalls.filter((c) => c.path === "feeds:linkLegacyFeed");
+  assert.equal(linkCalls.length, 1);
+  assert.equal(linkCalls[0].args.legacyFeedId, legacyFeedId);
+  assert.equal(linkCalls[0].auth, "Bearer jwt_token_user_1");
 
   // Verifies local storage hydration
   const updatedSettings = env.store.get("prairierunSettings");
@@ -387,4 +396,145 @@ test("authenticateAndHydrate returns a degraded result instead of throwing when 
   assert.equal(settings.relay.feedId, "feed-anon-123");
   assert.equal(settings.relay.authAccount, undefined);
   assert.equal(env.store.get("prairierunSecrets").relayPublishKey, "anon-key-123");
+});
+
+test("authenticateAndHydrate pulls saved profile state onto a fresh install", async () => {
+  const env = installMockExt();
+  const calls = [];
+
+  globalThis.fetch = async (url, init) => {
+    const body = init?.body ? JSON.parse(init.body) : {};
+    calls.push({ url, path: body.path, args: body.args });
+    if (body.path === "auth:signIn" && body.args?.provider === "google") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          status: "success",
+          value: { redirect: "https://accounts.google.com/o/oauth2/v2/auth?client_id=test.apps.googleusercontent.com", verifier: "verif_1" },
+        }),
+      };
+    }
+    if (body.path === "auth:signIn" && body.args?.params?.code) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ status: "success", value: { tokens: { token: "jwt_profile_1" } } }),
+      };
+    }
+    if (body.path === "feeds:getOrCreateFeed") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ status: "success", value: { feedId: "feed-synced-1", key: "pub-key-1" } }),
+      };
+    }
+    if (body.path === "profile:syncProfile") {
+      assert.equal(body.args.localHasCustomizations, false);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          status: "success",
+          value: {
+            action: "pulled",
+            updatedAt: 5000,
+            state: {
+              settings: {
+                completionThreshold: 90,
+                notificationLeadMinutes: 120,
+                sources: { prairielearn: { enabled: true }, canvas: { enabled: true }, courseweb: { enabled: true } },
+                courseWebsites: ["https://courses.grainger.illinois.edu/cs425/fa2026/assignments"],
+              },
+              canvasFeedUrl: "https://canvas.illinois.edu/feeds/calendars/user_abc.ics",
+              keywordFilters: ["quizlet", "practice"],
+              hiddenFromCalendar: ["dl-hidden-1"],
+              removedDeadlines: ["dl-removed-1"],
+              assignmentLinks: { inst1: "assess1" },
+              deadlines: [{ id: "dl-1", title: "MP1", source: "courseweb" }],
+              courseLinks: { "CS 425": "https://courses.grainger.illinois.edu/cs425/fa2026" },
+              courses: [{ id: "cs425", label: "CS 425" }],
+              relayStatus: { url: "https://blob.vercel-storage.com/feed.ics", feedId: "feed-synced-1" },
+              courseFeeds: { "CS 425": { url: "https://blob.vercel-storage.com/cs425.ics" } },
+            },
+          },
+        }),
+      };
+    }
+    throw new Error(`Unexpected fetch path: ${body.path}`);
+  };
+
+  const result = await feedAuth.authenticateAndHydrate();
+  assert.equal(result.ok, true);
+  assert.equal(result.profileAction, "pulled");
+  assert.equal(env.store.get("prairierunSettings").completionThreshold, 90);
+  assert.deepEqual(env.store.get("prairierunSettings").courseWebsites, ["https://courses.grainger.illinois.edu/cs425/fa2026/assignments"]);
+  assert.equal(env.store.get("prairierunSecrets").canvasFeedUrl, "https://canvas.illinois.edu/feeds/calendars/user_abc.ics");
+  assert.equal(env.store.get("prairierunSecrets").relayPublishKey, "pub-key-1");
+  assert.deepEqual(env.store.get("prairierunKeywordFilters"), ["quizlet", "practice"]);
+  assert.equal(env.store.get("prairierunDeadlines").length, 1);
+  assert.equal(env.store.get("prairierunCourseLinks")["CS 425"], "https://courses.grainger.illinois.edu/cs425/fa2026");
+  assert.equal(env.store.get("prairierunRelayStatus").url, "https://blob.vercel-storage.com/feed.ics");
+  assert.equal(env.store.get("prairierunProfileSyncMeta").lastSyncedAt, 5000);
+});
+
+test("pushLocalProfile pushes changes when authenticated and skips when signed out", async () => {
+  const env = installMockExt();
+  const unauth = await feedAuth.pushLocalProfile();
+  assert.equal(unauth.ok, false);
+  assert.equal(unauth.skipped, "unauthenticated");
+
+  env.sessionStore.set("prairierunFeedAuthToken", "jwt_push_1");
+  env.store.set("prairierunSettings", { sources: { canvas: { enabled: true } }, completionThreshold: 95 });
+  let savedArgs = null;
+  globalThis.fetch = async (_url, init) => {
+    const body = JSON.parse(init.body);
+    assert.equal(body.path, "profile:saveProfile");
+    savedArgs = body.args;
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ status: "success", value: { updatedAt: 9000 } }),
+    };
+  };
+
+  const pushed = await feedAuth.pushLocalProfile();
+  assert.equal(pushed.ok, true);
+  assert.equal(pushed.action, "pushed");
+  assert.equal(JSON.parse(savedArgs.stateJson).settings.sources.canvas.enabled, true);
+  assert.equal(env.store.get("prairierunProfileSyncMeta").lastSyncedAt, 9000);
+});
+
+test("pullRemoteProfileIfNewer applies newer remote state and skips matching watermarks", async () => {
+  const env = installMockExt();
+  env.sessionStore.set("prairierunFeedAuthToken", "jwt_pull_1");
+  env.store.set("prairierunProfileSyncMeta", { lastSyncedAt: 1000 });
+
+  globalThis.fetch = async (_url, init) => {
+    const body = JSON.parse(init.body);
+    assert.equal(body.path, "profile:getProfile");
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        status: "success",
+        value: { updatedAt: 1000, state: { settings: { completionThreshold: 80 } } },
+      }),
+    };
+  };
+  const noop = await feedAuth.pullRemoteProfileIfNewer();
+  assert.equal(noop.action, "noop");
+
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      status: "success",
+      value: { updatedAt: 2500, state: { settings: { completionThreshold: 85 } } },
+    }),
+  });
+  const pulled = await feedAuth.pullRemoteProfileIfNewer();
+  assert.equal(pulled.action, "pulled");
+  assert.equal(env.store.get("prairierunSettings").completionThreshold, 85);
+  assert.equal(env.store.get("prairierunProfileSyncMeta").lastSyncedAt, 2500);
 });
